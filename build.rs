@@ -1,4 +1,4 @@
-//! Packs the vendored binary templates (`assets/templates/*.bt`) and JSON
+//! Peacks the vendored binary templates (`assets/templates/*.bt`) and JSON
 //! Schemas (`assets/schemas/`) into compressed bundles that `src/bt/bundle.rs`
 //! and `src/schema/bundle.rs` embed.
 //!
