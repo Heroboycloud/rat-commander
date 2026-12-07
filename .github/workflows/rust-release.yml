@@ -1,0 +1,243 @@
+# Save as: .github/workflows/release.yml
+name: Build & Release Rust Binaries
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NTFY_URL: https://ntfy.sh/az_alerts
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_RELEASE_STRIP: "true"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+
+jobs:
+  # ---------------------------------------------------------------- prepare
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+    steps:
+      - id: t
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="build-${{ github.run_number }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Notify start
+        continue-on-error: true
+        run: |
+          curl -fsS --max-time 15 \
+            -H "Title: Build started: ${{ github.repository }}" \
+            -H "Tags: hammer_and_wrench" \
+            -H "Click: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            -d "Rust build started for commit ${GITHUB_SHA::7} on ${{ github.ref_name }}. Release tag: ${{ steps.t.outputs.tag }}" \
+            "$NTFY_URL" || true
+
+  # ------------------------------------------------------------------ build
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # a failing target never cancels the others
+      matrix:
+        include:
+          # Windows x64 (cross-compiled with zig, runs on any 64-bit Windows)
+          - name: windows-amd64
+            builder: zigbuild
+            target: x86_64-pc-windows-gnu
+            ext: .exe
+            fb_target: ""
+          # Android Termux: real Android (bionic) build via the NDK,
+          # falls back to a static musl build if the NDK build fails
+          - name: termux-aarch64
+            builder: ndk
+            target: aarch64-linux-android
+            ext: ""
+            fb_target: aarch64-unknown-linux-musl
+          # Ubuntu WSL: glibc 2.17 baseline = works on every Ubuntu/WSL version
+          - name: wsl-ubuntu-amd64
+            builder: zigbuild
+            target: x86_64-unknown-linux-gnu.2.17
+            ext: ""
+            fb_target: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        continue-on-error: true
+
+      - name: Install cargo-zigbuild + zig
+        continue-on-error: true
+        run: |
+          python3 -m venv "$HOME/zb"
+          "$HOME/zb/bin/pip" install --quiet cargo-zigbuild ziglang
+          echo "$HOME/zb/bin" >> "$GITHUB_PATH"
+
+      - name: Build ${{ matrix.name }}
+        id: build
+        continue-on-error: true
+        env:
+          NAME: ${{ matrix.name }}
+          BUILDER: ${{ matrix.builder }}
+          TARGET: ${{ matrix.target }}
+          FB_TARGET: ${{ matrix.fb_target }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          set -u
+          [ -f Cargo.toml ] || { echo "No Cargo.toml in repo root"; exit 1; }
+
+          # Binary names (the ones `cargo install` would install)
+          BINS="$(cargo metadata --no-deps --format-version 1 | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(t['name'] for p in d['packages'] for t in p['targets'] if 'bin' in t['kind']))")"
+          [ -n "$BINS" ] || { echo "No binary targets found"; exit 1; }
+          echo "Binaries: $BINS"
+
+          OUTDIR=""
+          build_one() {
+            local builder="$1" target="$2"
+            local base="${target%%.[0-9]*}"
+            echo "=== Building $base with $builder ==="
+            rustup target add "$base" || return 1
+            if [ "$builder" = "ndk" ]; then
+              local ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+              [ -d "$ndk" ] || { echo "Android NDK not found"; return 1; }
+              local bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+              export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android24-clang"
+              export CC_aarch64_linux_android="$bin/aarch64-linux-android24-clang"
+              export AR_aarch64_linux_android="$bin/llvm-ar"
+              cargo build --release --bins --target "$base" || return 1
+            else
+              cargo zigbuild --release --bins --target "$target" || return 1
+            fi
+            OUTDIR="target/$base/release"
+            return 0
+          }
+
+          if ! build_one "$BUILDER" "$TARGET"; then
+            if [ -n "$FB_TARGET" ]; then
+              echo "Primary build failed, trying fallback $FB_TARGET"
+              build_one zigbuild "$FB_TARGET" || exit 1
+            else
+              exit 1
+            fi
+          fi
+
+          mkdir -p dist
+          FOUND=0
+          for b in $BINS; do
+            src="$OUTDIR/$b$EXT"
+            [ -f "$src" ] || continue
+            FOUND=1
+            if [ "$EXT" = ".exe" ]; then
+              cp "$src" "dist/$b-$NAME.exe"
+            else
+              chmod +x "$src"
+              tar -C "$OUTDIR" -czf "dist/$b-$NAME.tar.gz" "$b"
+            fi
+            file "$src" || true
+          done
+          [ "$FOUND" = "1" ] || { echo "No binaries produced"; exit 1; }
+          ls -lh dist
+
+      - name: Upload artifact
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Notify result
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ "${{ steps.build.outcome }}" = "success" ]; then
+            T="Built OK: ${{ matrix.name }}"; TAGS="white_check_mark"
+          else
+            T="Build FAILED (skipped): ${{ matrix.name }}"; TAGS="x"
+          fi
+          curl -fsS --max-time 15 \
+            -H "Title: $T" -H "Tags: $TAGS" \
+            -H "Click: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            -d "${{ github.repository }} @ ${GITHUB_SHA::7}" \
+            "$NTFY_URL" || true
+
+  # ---------------------------------------------------------------- release
+  release:
+    needs: [prepare, build]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built binaries
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: dist
+          merge-multiple: true
+
+      - name: Collect files
+        id: files
+        run: |
+          mkdir -p dist
+          cd dist
+          COUNT=$(ls -1 | wc -l)
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          if [ "$COUNT" -gt 0 ]; then sha256sum * > checksums.txt; fi
+          ls -lh
+
+      - name: Publish release
+        id: rel
+        if: steps.files.outputs.count != '0'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: true
+          fail_on_unmatched_files: false
+          files: dist/*
+          body: |
+            ## Downloads
+            - **Windows x64**: `*-windows-amd64.exe`
+            - **Android Termux (aarch64)**: `*-termux-aarch64.tar.gz`
+            - **Ubuntu WSL / Linux x64**: `*-wsl-ubuntu-amd64.tar.gz`
+
+            Linux/Termux: `tar -xzf <file>.tar.gz && ./<name>`
+
+      - name: Notify final result
+        if: always()
+        continue-on-error: true
+        run: |
+          BASE="${{ github.server_url }}/${{ github.repository }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
+          COUNT="${{ steps.files.outputs.count }}"
+          if [ -z "$COUNT" ] || [ "$COUNT" = "0" ]; then
+            curl -fsS --max-time 15 -H "Title: Release FAILED" -H "Tags: rotating_light" \
+              -H "Click: $BASE/actions/runs/${{ github.run_id }}" \
+              -d "No binaries were built for ${{ github.repository }}. Check the logs." "$NTFY_URL" || true
+            exit 0
+          fi
+          MSG="Release $TAG is live!"$'\n'"Page: $BASE/releases/tag/$TAG"
+          for f in dist/*; do
+            n=$(basename "$f")
+            [ "$n" = "checksums.txt" ] && continue
+            MSG="$MSG"$'\n'"- $n: $BASE/releases/download/$TAG/$n"
+          done
+          curl -fsS --max-time 15 \
+            -H "Title: Release ready: ${{ github.repository }}" \
+            -H "Tags: rocket,tada" \
+            -H "Click: $BASE/releases/tag/$TAG" \
+            -H "Actions: view, Open release, $BASE/releases/tag/$TAG" \
+            -d "$MSG" "$NTFY_URL" || true
